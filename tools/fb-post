@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""fb-post — Facebook Page Post Tool for Yombo Agent.
+
+Usage:
+    fb-post "Your post text here"
+    fb-post --image <url> "Post text with image"
+    fb-post --link <url> "Post text with link"
+    fb-post --status <post_id>       Check post status
+
+Env vars required:
+    FB_PAGE_ID           — Facebook Page ID
+    FB_PAGE_ACCESS_TOKEN — Page Access Token (with pages_manage_posts permission)
+"""
+
+import json
+import os
+import re
+import sys
+import urllib.request
+import urllib.parse
+import urllib.error
+
+GRAPH_API = "https://graph.facebook.com/v25.0"
+
+
+def fix_surrogates(text):
+    """Fix escaped surrogate pairs."""
+    pattern = re.compile(
+        r'\\ud([89a-f][0-9a-f]{2})\\ud([c-f][0-9a-f]{2})', re.IGNORECASE
+    )
+    def replace(m):
+        high = int(m.group(1), 16) | 0xD000
+        low = int(m.group(2), 16) | 0xD000
+        cp = 0x10000 + (high - 0xD800) * 0x400 + (low - 0xDC00)
+        return chr(cp)
+    return pattern.sub(replace, text)
+
+
+def ensure_utf8(text):
+    """Ensure text is clean UTF-8 (Cyrillic, emoji support)."""
+    if not isinstance(text, str):
+        text = str(text)
+    text = fix_surrogates(text)
+    try:
+        text.encode('utf-8')
+    except UnicodeEncodeError:
+        text = text.encode('utf-8', errors='surrogatepass').decode('utf-8', errors='replace')
+    return text
+
+
+def get_credentials():
+    """Load Facebook Page credentials from environment."""
+    page_id = os.environ.get("FB_PAGE_ID", "")
+    token = os.environ.get("FB_PAGE_ACCESS_TOKEN", "")
+    if not page_id or not token:
+        print("ERROR: FB_PAGE_ID and FB_PAGE_ACCESS_TOKEN required.", file=sys.stderr)
+        print("Set them in .env file.", file=sys.stderr)
+        sys.exit(1)
+    return page_id, token
+
+
+def post_to_page(text, image_url=None, link_url=None):
+    """Post to Facebook Page via Graph API."""
+    page_id, token = get_credentials()
+    text = ensure_utf8(text)
+
+    if image_url:
+        # Photo post
+        endpoint = f"{GRAPH_API}/{page_id}/photos"
+        params = {
+            "access_token": token,
+            "caption": text,
+            "url": image_url,
+        }
+    else:
+        # Text/link post
+        endpoint = f"{GRAPH_API}/{page_id}/feed"
+        params = {
+            "access_token": token,
+            "message": text,
+        }
+        if link_url:
+            params["link"] = link_url
+
+    data = urllib.parse.urlencode(params).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint, data=data,
+        headers={"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"}
+    )
+
+    try:
+        with urllib.request.urlopen(req) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+            post_id = result.get("id") or result.get("post_id", "unknown")
+            print(f"Facebook post published!")
+            print(f"  Post ID: {post_id}")
+            print(f"  URL: https://facebook.com/{post_id}")
+            return result
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        print(f"ERROR: Facebook API returned {e.code}", file=sys.stderr)
+        try:
+            err = json.loads(body)
+            print(f"  {json.dumps(err, indent=2, ensure_ascii=False)}", file=sys.stderr)
+        except json.JSONDecodeError:
+            print(f"  {body}", file=sys.stderr)
+        sys.exit(1)
+
+
+def check_status(post_id):
+    """Check post status/insights."""
+    _, token = get_credentials()
+    url = f"{GRAPH_API}/{post_id}?fields=id,message,created_time,shares,likes.summary(true),comments.summary(true)&access_token={token}"
+    req = urllib.request.Request(url)
+
+    try:
+        with urllib.request.urlopen(req) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        print(f"ERROR: {e.code} — {body}", file=sys.stderr)
+        sys.exit(1)
+
+
+
+
+def main():
+    args = sys.argv[1:]
+
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__)
+        sys.exit(0)
+
+    image_url = None
+    link_url = None
+    texts = []
+
+    i = 0
+    while i < len(args):
+        if args[i] == "--image" and i + 1 < len(args):
+            image_url = args[i + 1]
+            i += 2
+        elif args[i] == "--link" and i + 1 < len(args):
+            link_url = args[i + 1]
+            i += 2
+        elif args[i] == "--status" and i + 1 < len(args):
+            check_status(args[i + 1])
+            return
+        else:
+            texts.append(args[i])
+            i += 1
+
+    if not texts:
+        print("ERROR: No post text provided.", file=sys.stderr)
+        print('Usage: fb-post "Your post text"', file=sys.stderr)
+        sys.exit(1)
+
+    post_to_page(texts[0], image_url=image_url, link_url=link_url)
+
+
+if __name__ == "__main__":
+    main()

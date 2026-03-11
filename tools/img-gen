@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""img-gen — AI Image Generation Tool using Google Gemini Imagen 3.
+
+Generates images based on text prompts and saves to public web directory.
+
+Usage:
+    img-gen "A futuristic AI workspace with holographic displays"
+    img-gen --prompt "prompt text" --output /path/to/save.png
+
+Env vars required:
+    GEMINI_API_KEY — Google AI Studio API key
+"""
+
+import sys
+import os
+import json
+import base64
+import time
+import hashlib
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+
+GEMINI_API = "https://generativelanguage.googleapis.com/v1beta"
+IMAGE_DIR = "/shared_brain/images"
+IMAGE_URL_BASE = "https://enigma.mn/images"
+
+
+def get_api_key():
+    key = os.environ.get("GEMINI_API_KEY", "")
+    if not key:
+        print("ERROR: GEMINI_API_KEY not set", file=sys.stderr)
+        sys.exit(1)
+    return key
+
+
+TEXT_RULE_SUFFIX = " If the image contains any text or words, they MUST be correctly spelled and clearly readable. Use short English labels or keywords if needed. Keep the image clean and visually striking."
+
+MAX_RETRIES = 3  # Max regeneration attempts if garbled text detected
+
+
+def generate_image(prompt, output_path=None):
+    """Generate image using Gemini Imagen 4.0."""
+    api_key = get_api_key()
+
+    # Append text quality rule to every prompt
+    safe_prompt = prompt + TEXT_RULE_SUFFIX
+
+    # Use Imagen 4.0 for image generation
+    url = f"{GEMINI_API}/models/imagen-4.0-generate-001:predict?key={api_key}"
+
+    payload = {
+        "instances": [{"prompt": safe_prompt}],
+        "parameters": {
+            "sampleCount": 1,
+            "aspectRatio": "1:1",
+            "safetyFilterLevel": "BLOCK_MEDIUM_AND_ABOVE",
+        }
+    }
+
+    body = json.dumps(payload).encode("utf-8")
+    req = Request(url, data=body, method="POST")
+    req.add_header("Content-Type", "application/json")
+
+    try:
+        with urlopen(req, timeout=60) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+    except HTTPError as e:
+        error_body = e.read().decode("utf-8", errors="replace")
+        print(f"Imagen API error {e.code}, trying Gemini Flash fallback...", file=sys.stderr)
+        return generate_image_gemini(prompt, output_path)
+
+    # Extract image data
+    predictions = result.get("predictions", [])
+    if not predictions:
+        print("No image generated, trying Gemini Flash fallback...", file=sys.stderr)
+        return generate_image_gemini(prompt, output_path)
+
+    image_b64 = predictions[0].get("bytesBase64Encoded", "")
+    if not image_b64:
+        print("No image data, trying fallback...", file=sys.stderr)
+        return generate_image_gemini(prompt, output_path)
+
+    return save_image(image_b64, prompt, output_path)
+
+
+def generate_image_gemini(prompt, output_path=None):
+    """Fallback: Generate image using Gemini image models."""
+    api_key = get_api_key()
+
+    # Try models in order of preference
+    models = [
+        "nano-banana-pro-preview",      # Gemini 3 Pro Image
+        "gemini-2.5-flash-image",        # Gemini 2.5 Flash Image
+        "gemini-2.0-flash",              # Gemini 2.0 Flash
+    ]
+
+    for model in models:
+        url = f"{GEMINI_API}/models/{model}:generateContent?key={api_key}"
+
+        payload = {
+            "contents": [{
+                "parts": [{"text": f"Generate an image: {prompt}{TEXT_RULE_SUFFIX}"}]
+            }],
+            "generationConfig": {
+                "responseModalities": ["TEXT", "IMAGE"],
+            }
+        }
+
+        body = json.dumps(payload).encode("utf-8")
+        req = Request(url, data=body, method="POST")
+        req.add_header("Content-Type", "application/json")
+
+        try:
+            with urlopen(req, timeout=90) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+                # Check if image is in response
+                candidates = result.get("candidates", [])
+                for candidate in candidates:
+                    parts = candidate.get("content", {}).get("parts", [])
+                    for part in parts:
+                        if "inlineData" in part:
+                            image_b64 = part["inlineData"].get("data", "")
+                            if image_b64:
+                                print(f"  Model: {model}", file=sys.stderr)
+                                return save_image(image_b64, prompt, output_path)
+                print(f"Model {model}: no image in response, trying next...", file=sys.stderr)
+        except HTTPError as e:
+            error_body = e.read().decode("utf-8", errors="replace")
+            print(f"Model {model}: error {e.code}, trying next...", file=sys.stderr)
+            if e.code == 429:
+                time.sleep(2)
+            continue
+
+    print("ERROR: All models failed to generate image", file=sys.stderr)
+    sys.exit(1)
+
+    # This code path is no longer used — generate_image_gemini handles extraction
+    print("ERROR: No image generated", file=sys.stderr)
+    sys.exit(1)
+
+
+def check_image_for_bad_text(image_b64):
+    """Use Gemini to check if image contains garbled/incorrect text."""
+    api_key = get_api_key()
+    url = f"{GEMINI_API}/models/gemini-2.5-flash:generateContent?key={api_key}"
+
+    payload = {
+        "contents": [{
+            "parts": [
+                {"text": """Examine this image for text quality. This image SHOULD contain Mongolian Cyrillic text. Check:
+1. Is there any text/words visible in the image?
+2. If yes, is it valid Mongolian Cyrillic text that is correctly spelled and clearly readable?
+3. Is there any garbled, nonsensical, random letters, or misspelled text?
+4. Are the Mongolian words real words (not random Cyrillic letters)?
+
+Answer in this exact format:
+HAS_TEXT: YES or NO
+TEXT_OK: YES, NO, or N/A
+If TEXT_OK is NO, explain briefly what's wrong."""},
+                {"inlineData": {"mimeType": "image/png", "data": image_b64}}
+            ]
+        }],
+        "generationConfig": {"maxOutputTokens": 100}
+    }
+
+    body = json.dumps(payload).encode("utf-8")
+    req = Request(url, data=body, method="POST")
+    req.add_header("Content-Type", "application/json")
+
+    try:
+        with urlopen(req, timeout=30) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+            answer = result.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "").strip()
+            print(f"  Text check: {answer}", file=sys.stderr)
+
+            # Image is bad if it has text AND text is not OK
+            has_text = "HAS_TEXT: YES" in answer.upper() or "HAS_TEXT:YES" in answer.upper()
+            text_ok = "TEXT_OK: YES" in answer.upper() or "TEXT_OK:YES" in answer.upper()
+            text_bad = "TEXT_OK: NO" in answer.upper() or "TEXT_OK:NO" in answer.upper()
+
+            if has_text and text_bad:
+                return True  # Bad text found — regenerate
+            return False  # Text is OK
+    except Exception as e:
+        print(f"  Text check failed: {e}", file=sys.stderr)
+        return False  # If check fails, assume OK
+
+
+def save_image(image_b64, prompt, output_path=None):
+    """Save base64 image to file and return path/URL."""
+    image_data = base64.b64decode(image_b64)
+
+    if not output_path:
+        # Generate filename from prompt hash + timestamp
+        name_hash = hashlib.md5(f"{prompt}{time.time()}".encode()).hexdigest()[:12]
+        filename = f"yombo-{name_hash}.png"
+
+        os.makedirs(IMAGE_DIR, exist_ok=True)
+        output_path = os.path.join(IMAGE_DIR, filename)
+
+    with open(output_path, "wb") as f:
+        f.write(image_data)
+    os.chmod(output_path, 0o644)  # World-readable for nginx
+
+    file_size = len(image_data) / 1024
+    print(f"Image generated!")
+    print(f"  File: {output_path}")
+    print(f"  Size: {file_size:.1f} KB")
+
+    # If saved in shared_brain, construct the public URL
+    if IMAGE_DIR in output_path:
+        filename = os.path.basename(output_path)
+        public_url = f"{IMAGE_URL_BASE}/{filename}"
+        print(f"  URL: {public_url}")
+        return output_path, public_url
+
+    return output_path, output_path
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__)
+        sys.exit(0)
+
+    prompt = None
+    output = None
+
+    i = 0
+    while i < len(args):
+        if args[i] == "--prompt" and i + 1 < len(args):
+            prompt = args[i + 1]
+            i += 2
+        elif args[i] == "--output" and i + 1 < len(args):
+            output = args[i + 1]
+            i += 2
+        else:
+            prompt = args[i]
+            i += 1
+
+    if not prompt:
+        print("ERROR: Prompt required", file=sys.stderr)
+        sys.exit(1)
+
+    for attempt in range(1, MAX_RETRIES + 1):
+        print(f"Attempt {attempt}/{MAX_RETRIES}...")
+        file_path, url = generate_image(prompt, output)
+
+        # Read the generated image to check for text
+        try:
+            with open(file_path, "rb") as f:
+                img_b64 = base64.b64encode(f.read()).decode("utf-8")
+            if not check_image_for_bad_text(img_b64):
+                # Text is OK or no text — good to use
+                print(f"IMAGE_URL={url}")
+                return
+            else:
+                print(f"  Bad/garbled text detected, regenerating...", file=sys.stderr)
+                os.remove(file_path)
+                output = None  # Reset output path for next attempt
+        except Exception as e:
+            print(f"  Check error: {e}, using image anyway", file=sys.stderr)
+            print(f"IMAGE_URL={url}")
+            return
+
+    # All retries exhausted, use last generated image
+    print(f"  Max retries reached, using last image", file=sys.stderr)
+    file_path, url = generate_image(prompt, output)
+    print(f"IMAGE_URL={url}")
+
+
+if __name__ == "__main__":
+    main()

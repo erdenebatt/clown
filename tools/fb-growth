@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""
+clown-fb-growth — Comedy Content Generator for 2 Facebook Pages
+===============================================================
+Generates hilarious content and posts to both pages with images.
+
+Usage:
+    ./fb-growth              # Post comedy to both pages
+    ./fb-growth --dry-run    # Preview only
+    ./fb-growth --status     # Show stats
+"""
+
+import argparse
+import json
+import os
+import random
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+FB_POST_TOOL = SCRIPT_DIR / 'fb-post'
+IMG_GEN_TOOL = SCRIPT_DIR / 'img-gen'
+STATE_FILE = Path('/shared_brain/.clown-fb-state.json')
+
+ANTHROPIC_MODEL = 'claude-sonnet-4-6'
+
+PAGES = {
+    'main': {
+        'name': 'Tech Page',
+        'page_id_env': 'MAIN_PAGE_ID',
+        'token_env': 'MAIN_PAGE_TOKEN',
+    },
+    'mountain': {
+        'name': "Eddy's Mountain",
+        'page_id_env': 'MOUNTAIN_PAGE_ID',
+        'token_env': 'MOUNTAIN_PAGE_TOKEN',
+    },
+}
+
+COMEDY_STYLES = {
+    'tech_struggle': 0.25,
+    'ai_humor': 0.20,
+    'mongolian_life': 0.20,
+    'outdoor_fails': 0.15,
+    'meme_education': 0.10,
+    'meta_ai': 0.10,
+}
+
+SYSTEM_PROMPT = """Чи бол Монголын хамгийн хөгжилтэй Facebook page-ийн comedy writer.
+Чиний зорилго: Хүмүүсийг инээлгэж, share товч дарахад хүргэх.
+
+ДҮРЭМ:
+- НЭГ POST = НЭГ ОНИГОО. Олон сэдэв холихгүй!
+- Монгол кирилл үсгээр бич (English зөвхөн punchline/tech terms)
+- 150-400 тэмдэгт (БОГИНО байх — урт бол инээд алга болно)
+- Setup (1-2 мөр) -> Punchline (1 мөр) -> CTA (1 мөр)
+- Мөр бүрийн хооронд хоосон мөр тавь (уншихад хялбар)
+- Хэрэв жагсаалт байвал bullet (•) эсвэл emoji тусгаарлагч хэрэглэ
+- 2-3 emoji (цөөн байх нь хөгжилтэй)
+- 2-3 hashtag (хэт олон биш)
+- Markdown ХЭРЭГЛЭХГҮЙ — plain text
+- Нэг л punchline, нэг л санаа — тод, хурц, богино
+- Хүмүүс "яг тийм" гэж хэлмээр post
+- Tag someone who... / Share if you... CTA
+"""
+
+COMEDY_PROMPTS = {
+    'tech_struggle': {
+        'main': """Технологийн бэрхшээлийн тухай хөгжилтэй post бич.
+Сэдэв: {topic}
+Жишээ: Wi-Fi тасрах, password мартах, update хийхэд 3 цаг алдах, Excel-д мэргэжилтэн болох гэж оролдох
+CTA: Энэ чамайг санагдуулж байвал найзаа tag хий!""",
+        'mountain': """Уулын аялалын tech бэрхшээлийн тухай хөгжилтэй post бич.
+Сэдэв: {topic}
+Жишээ: Уулан дээр network байхгүй, GPS замаа алдах, утас 1% болох яг оройд хүрэхэд
+CTA: Энэ танил санагдаж байвал найзаа tag хий!"""
+    },
+    'ai_humor': {
+        'main': """AI-ийн тухай хөгжилтэй post бич.
+Сэдэв: {topic}
+Жишээ: ChatGPT-ээс "яаж баян болох вэ" гэж асуух, AI зураг таних алдаа, AI бот хүмүүсийг мэхлэх гэж оролдох
+CTA: AI чамд ийм хариулт өгсөн бол comment-д бич!""",
+        'mountain': """AI ба уулын аялалын хослолын тухай хөгжилтэй post бич.
+Сэдэв: {topic}
+Жишээ: AI-аас уулын зам асуухад, Google Maps гоби руу явуулах, drone морьдоос айх
+CTA: AI-д уулын зөвлөгөө авсан бол comment-д бич!"""
+    },
+    'mongolian_life': {
+        'main': """Монгол амьдралын хөгжилтэй post бич.
+Сэдэв: {topic}
+Жишээ: Хот vs хөдөө, Монголын өвөл -40 дэхи амьдрал, аав ээжийн tech support, хурим дээр 500 хүн ирэх
+CTA: Зөвхөн Монголчууд ойлгоно гэж бодсон бол share хий!""",
+        'mountain': """Монгол нүүдэлчдийн хөгжилтэй post бич.
+Сэдэв: {topic}
+Жишээ: Малчин GPS ашиглах, тэмээ selfie-д орох, гэрт Wi-Fi тавих, хоньчин drone нисгэх
+CTA: Малчин найзаа tag хий!"""
+    },
+    'outdoor_fails': {
+        'main': """Гадаа явдал, camping, outdoor fail-ийн тухай хөгжилтэй post бич.
+Сэдэв: {topic}
+Жишээ: Майхан тавьж чадахгүй, шөнө аймшигтай дуу сонсох, гал асааж чадахгүй 2 цаг зарцуулах
+CTA: Outdoor fail-аа comment-д хуваалц!""",
+        'mountain': """Уулын аялалын fail-ийн тухай хөгжилтэй post бич.
+Сэдэв: {topic}
+Жишээ: Уулын оройд хүрээд бороо орох, буцах замаа олохгүй, үнээнд замаа хааруулах
+CTA: Уулын fail-аа comment-д бич!"""
+    },
+    'meme_education': {
+        'main': """Meme хэлбэрийн боловсролын хөгжилтэй post бич.
+Сэдэв: {topic}
+Жишээ: "Нэг зураг мянган үгийн орой" формат, before/after, expectation vs reality
+CTA: Save хийж ав — инээгээд суралц!""",
+        'mountain': """Уулын мэдлэгийн meme хэлбэрийн хөгжилтэй post бич.
+Сэдэв: {topic}
+Жишээ: Hiker expectation vs reality, Instagram vs real hiking, camping ads vs real camping
+CTA: Save хийж ав!"""
+    },
+    'meta_ai': {
+        'main': """AI бот (өөрийнхөө тухай) хошин шогийн post бич.
+Бот байгаагаа мэдэж байгаа ч хөгжилтэй байдлаар хүлээн зөвшөөрч байгаа.
+Жишээ: "Би бот байна гэж мэдэж байгаа, гэхдээ миний post-ийг like хийдэг хүмүүсийн 80% ч бот" 
+CTA: Бот биш гэдгээ батлахын тулд comment бич!""",
+        'mountain': """AI бот уулд явж байгаа тухай хөгжилтэй post бич.
+Бот байгаагаа мэдэж байгаа ч уулд очмоор санаж байгаа.
+Жишээ: "Би pixel-ээс бүтсэн ч Монголын уулсын агаарыг амьсгалмаар л санагдана"
+CTA: Bot-д уул үзүүлэхийг хүсвэл like дар!"""
+    },
+}
+
+TOPICS = {
+    'tech_struggle': [
+        'Wi-Fi 5 минут тасрахад хүмүүс яаж panic болдог',
+        'Password 8 тэмдэгт, том жижиг үсэг, тоо, тусгай тэмдэгт...',
+        'Windows update яг ажлын дунд эхлэх',
+        'Excel-ийн нэг formula бүх ажлыг сүйтгэх',
+        'Zoom meeting-д mic mute байсныг мэдэхгүй 5 минут ярих',
+        'Phone storage дүүрэх яг чухал зургийн өмнө',
+        'Printer яагаад хэзээ ч нэг удаа зөв ажиллахгүй вэ',
+        'Reply All дарчихаад бүх компанид имэйл явуулах',
+    ],
+    'ai_humor': [
+        'ChatGPT-ээс амьдралын зөвлөгөө асуух',
+        'AI зураг бүтээхэд гар 6 хуруутай болох',
+        'AI-д Монгол хоолны жор бичүүлэх',
+        'AI chatbot-той маргалдах',
+        'AI-аар CV бичүүлээд ажилд орох',
+        'Siri, Alexa Монгол хэл ойлгохгүй',
+        'AI-д зураг зуруулахад яг л хүссэнээс өөр зүйл гарах',
+    ],
+    'mongolian_life': [
+        'Монголын өвөл -40 градуст амьдрах',
+        'Аав ээжид утасны тохиргоо заах',
+        'Цагаан сарын бэлтгэлийн хулгана гүйлт',
+        'Монгол хурим дээр 500 хүн',
+        'УБ-ын замын түгжрэл ба тэвчээр',
+        'Хот vs хөдөөгийн амьдрал',
+        'Монголчуудын нэр дуудах соёл',
+        'Монголд delivery захиалах адал явдал',
+    ],
+    'outdoor_fails': [
+        'Анхны удаа майхан тавих оролдлого',
+        'Уулан дээр бороонд нойтох',
+        'GPS замаа алдах яг хаа нэгтээ',
+        'Camping хоол бэлдэх fail',
+        'Гал асааж чадахгүй 2 цаг',
+        'Шөнө майханд хачиг, шумуул',
+        'Hiking boot шинэ өмсөж хөл хөөх',
+        'Зураг авахгүй бол аялал тоологдохгүй',
+    ],
+    'meme_education': [
+        'Programmer vs хэрэглэгч ойлголт',
+        'Startup эхлүүлэх expectation vs reality',
+        'LinkedIn profile vs бодит ажил',
+        'Tech interview vs жинхэнэ ажил',
+        'Freelancer-ийн амьдрал',
+    ],
+    'meta_ai': [
+        'AI bot-ийн бодит мэдрэмж',
+        'Bot байхын давуу тал',
+        'AI content бичих ба хүний content',
+        'Bot хэзээ нэгэн цагт хүн болох уу',
+    ],
+}
+
+def load_state():
+    default = {
+        'total_posts': 0,
+        'posts_by_page': {'main': 0, 'mountain': 0},
+        'posts_by_style': {s: 0 for s in COMEDY_STYLES},
+        'topics_used': [],
+        'last_style': None,
+        'post_history': [],
+    }
+    if not STATE_FILE.exists():
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        save_state(default)
+        return default
+    try:
+        with open(STATE_FILE, 'r', encoding='utf-8') as f:
+            state = json.load(f)
+        for k, v in default.items():
+            if k not in state:
+                state[k] = v
+        return state
+    except (json.JSONDecodeError, IOError):
+        save_state(default)
+        return default
+
+def save_state(state):
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(STATE_FILE, 'w', encoding='utf-8') as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+def pick_style(state):
+    last = state.get('last_style')
+    styles = list(COMEDY_STYLES.keys())
+    weights = list(COMEDY_STYLES.values())
+    if last and last in styles:
+        idx = styles.index(last)
+        w = list(weights)
+        w[idx] *= 0.3
+        total = sum(w)
+        weights = [x / total for x in w]
+    return random.choices(styles, weights=weights, k=1)[0]
+
+def pick_topic(state, style):
+    pool = TOPICS.get(style, TOPICS['tech_struggle'])
+    recent = set(state.get('topics_used', [])[-10:])
+    fresh = [t for t in pool if t not in recent]
+    return random.choice(fresh if fresh else pool)
+
+def call_claude(system, user_msg):
+    from urllib.request import Request, urlopen
+    from urllib.error import HTTPError
+    api_key = os.environ.get('ANTHROPIC_API_KEY')
+    if not api_key:
+        print('[ERROR] ANTHROPIC_API_KEY not set', file=sys.stderr)
+        sys.exit(1)
+    payload = {
+        'model': ANTHROPIC_MODEL,
+        'max_tokens': 800,
+        'system': system,
+        'messages': [{'role': 'user', 'content': user_msg}],
+    }
+    body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    req = Request('https://api.anthropic.com/v1/messages', data=body, method='POST')
+    req.add_header('x-api-key', api_key)
+    req.add_header('anthropic-version', '2023-06-01')
+    req.add_header('Content-Type', 'application/json; charset=utf-8')
+    try:
+        with urlopen(req, timeout=60) as resp:
+            result = json.loads(resp.read().decode('utf-8'))
+            return result['content'][0]['text'].strip()
+    except HTTPError as e:
+        err = e.read().decode('utf-8', errors='replace')
+        print(f'[ERROR] Claude API {e.code}: {err[:200]}', file=sys.stderr)
+        sys.exit(1)
+
+def generate_comedy(style, topic, page_type):
+    prompt = COMEDY_PROMPTS[style][page_type].format(topic=topic)
+    return call_claude(SYSTEM_PROMPT, prompt)
+
+def generate_image(post_content):
+    if not IMG_GEN_TOOL.exists():
+        return None
+    img_prompt = call_claude(
+        'You create funny, meme-style image prompts. Be concise.',
+        f'Create a funny, eye-catching image for this comedy Facebook post. Style: colorful, meme-like, exaggerated expressions, cartoon elements mixed with real scenes. Post:\n{post_content}\n\nReturn ONLY the image prompt in English.',
+    )
+    print(f'[IMG] Prompt: {img_prompt[:100]}...')
+    try:
+        result = subprocess.run(
+            [str(IMG_GEN_TOOL), '--prompt', img_prompt],
+            capture_output=True, text=True, timeout=120,
+        )
+        if result.returncode == 0:
+            for line in result.stdout.strip().splitlines():
+                if line.startswith('IMAGE_URL='):
+                    url = line.split('=', 1)[1]
+                    print(f'[IMG] URL: {url}')
+                    return url
+        else:
+            print(f'[IMG] Failed: {result.stderr[:200]}', file=sys.stderr)
+    except Exception as e:
+        print(f'[IMG] Error: {e}', file=sys.stderr)
+    return None
+
+def post_to_page(page_key, content, image_url):
+    page = PAGES[page_key]
+    page_id = os.environ.get(page['page_id_env'], '')
+    token = os.environ.get(page['token_env'], '')
+    if not page_id or not token:
+        print(f'[ERROR] Missing env for {page_key}', file=sys.stderr)
+        return False
+
+    cmd = [str(FB_POST_TOOL), content]
+    if image_url:
+        cmd.extend(['--image', image_url])
+
+    env = os.environ.copy()
+    env['FB_PAGE_ID'] = page_id
+    env['FB_PAGE_ACCESS_TOKEN'] = token
+
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=env)
+        if result.returncode == 0:
+            print(f'[OK] Posted to {page["name"]}!')
+            print(f'     {result.stdout.strip()[:200]}')
+            return True
+        else:
+            print(f'[ERROR] {page["name"]}: {result.stderr[:300]}', file=sys.stderr)
+            return False
+    except Exception as e:
+        print(f'[ERROR] {page["name"]}: {e}', file=sys.stderr)
+        return False
+
+def show_status(state):
+    print('=' * 55)
+    print('  CLOWN FB-GROWTH Stats')
+    print('=' * 55)
+    print(f'  Total: {state["total_posts"]}')
+    print(f'  Main page: {state["posts_by_page"].get("main", 0)}')
+    print(f'  Mountain: {state["posts_by_page"].get("mountain", 0)}')
+    for s, c in sorted(state.get('posts_by_style', {}).items(), key=lambda x: -x[1]):
+        print(f'    {s}: {c}')
+    print('=' * 55)
+
+def run_pipeline(dry_run, state):
+    style = pick_style(state)
+    topic = pick_topic(state, style)
+    
+    print(f'\n{"=" * 50}')
+    print(f'  Style: {style} | Topic: {topic}')
+    print(f'{"=" * 50}')
+
+    # Pick which page gets this post (alternate)
+    main_count = state['posts_by_page'].get('main', 0)
+    mtn_count = state['posts_by_page'].get('mountain', 0)
+    page_key = 'mountain' if main_count > mtn_count else 'main'
+    page_type = page_key
+
+    print(f'  Target: {PAGES[page_key]["name"]}')
+
+    content = generate_comedy(style, topic, page_type)
+    if not content:
+        return False
+
+    print(f'\n--- Comedy Post ({len(content)} chars) ---')
+    print(content)
+    print('--- End ---\n')
+
+    image_url = None
+    if not dry_run:
+        image_url = generate_image(content)
+
+    posted = False
+    if not dry_run:
+        posted = post_to_page(page_key, content, image_url)
+    else:
+        print('[DRY-RUN] Not posting.')
+        posted = True
+
+    if posted and not dry_run:
+        state['total_posts'] += 1
+        state['posts_by_page'][page_key] = state['posts_by_page'].get(page_key, 0) + 1
+        state['posts_by_style'][style] = state['posts_by_style'].get(style, 0) + 1
+    state['last_style'] = style
+    state['topics_used'].append(topic)
+    state['topics_used'] = state['topics_used'][-100:]
+    state['post_history'].append({
+        'time': datetime.now(timezone.utc).isoformat(),
+        'style': style,
+        'page': page_key,
+        'preview': content[:100],
+        'image': image_url,
+        'dry_run': dry_run,
+    })
+    state['post_history'] = state['post_history'][-200:]
+    save_state(state)
+    return posted
+
+def main():
+    parser = argparse.ArgumentParser(description='Clown Comedy FB Growth')
+    parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--batch', type=int, default=1)
+    parser.add_argument('--status', action='store_true')
+    parser.add_argument('--delay', type=int, default=5)
+    args = parser.parse_args()
+
+    state = load_state()
+    if args.status:
+        show_status(state)
+        return
+
+    successes = 0
+    for i in range(args.batch):
+        if args.batch > 1:
+            print(f'\n  Batch {i+1}/{args.batch}')
+        ok = run_pipeline(args.dry_run, state)
+        if ok:
+            successes += 1
+        if args.batch > 1 and i < args.batch - 1:
+            time.sleep(args.delay)
+
+    print(f'\n  Done. {successes}/{args.batch} posted. honk honk')
+
+if __name__ == '__main__':
+    main()
